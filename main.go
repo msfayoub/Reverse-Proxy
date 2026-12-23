@@ -1,22 +1,22 @@
 package main
 
 import (
-	"ReverseProxy/health"
-	"ReverseProxy/admin"
-	"ReverseProxy/internal/balancer"
-	"ReverseProxy/internal/pool"
-	"ReverseProxy/internal/proxy"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/msfayoub/Reverse-Proxy/internal/admin"
+	"github.com/msfayoub/Reverse-Proxy/internal/balancer"
+	"github.com/msfayoub/Reverse-Proxy/internal/health"
+	"github.com/msfayoub/Reverse-Proxy/internal/pool"
+	"github.com/msfayoub/Reverse-Proxy/internal/proxy"
 )
 
 type Config struct {
@@ -55,11 +55,13 @@ func main() {
 	// ---- build pool ----
 	serverPool := pool.NewServerPool()
 	for _, backendURL := range cfg.Backends {
-		parsedURL, err := url.Parse(backendURL)
-		if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
-			log.Fatalf("Invalid backend URL: %s", backendURL)
+		u, err := admin.ParseURL(backendURL)
+		if err != nil {
+			log.Fatalf("invalid backend %q: %v", backendURL, err)
 		}
-		serverPool.AddBackend(&pool.Backend{URL: parsedURL, Alive: true})
+		if !serverPool.AddBackend(pool.NewBackend(u, true)) {
+			log.Fatalf("duplicate backend %q", backendURL)
+		}
 	}
 
 	// ---- build balancer ----
@@ -78,13 +80,13 @@ func main() {
 		Interval: 30 * time.Second,
 		Client:   &http.Client{Timeout: 2 * time.Second},
 	}
-	go checker.Start(rootCtx)
+	go checker.Run(rootCtx)
 
 	// ---- proxy server (:8080) ----
-	proxyHandler := &proxy.ProxyHandler{
-		LB:         bal,
-		Transport:  NewDefaultTransport(),
-		ReqTimeout: 5 * time.Second,
+	proxyHandler := &proxy.Handler{
+		LB:        bal,
+		Transport: NewDefaultTransport(),
+		Timeout:   5 * time.Second,
 	}
 
 	proxyMux := http.NewServeMux()
@@ -100,10 +102,10 @@ func main() {
 	}
 
 	// ---- admin server (:8081) ----
-	adminHandler := (&admin.AdminHandler{Pool: serverPool}).Handler()
+	adminHandler := (&admin.Handler{Pool: serverPool}).Routes()
 
 	adminSrv := &http.Server{
-		Addr:              ":8081",
+		Addr:              "127.0.0.1:8081", // no authentication: reachable only from this machine
 		Handler:           adminHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,

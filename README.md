@@ -5,10 +5,12 @@ A concurrent HTTP reverse proxy that spreads requests over several backends, tak
 ## Features
 
 - **Two load-balancing strategies:** round-robin and least-connections, behind one interface
-- **Health checks:** every backend is checked every 30 seconds; a refused connection takes it out immediately
-- **Admin API** on a separate port: status, add and remove backends without a restart
-- **Timeouts and cancellation** through `context`, with 502, 503 and 504 responses for the different failures
+- **Failover:** if a backend refuses the connection, it is taken out and the same request goes to another one
+- **Health checks:** all backends are checked in parallel every 30 seconds, and return once they respond again
+- **Admin API** on a separate local port: status, add and remove backends without a restart
+- **Timeouts and cancellation** through `context`
 - **Graceful shutdown** on Ctrl+C or SIGTERM
+- **Tested with the race detector**, including requests during health and pool changes
 
 ## How it works
 
@@ -18,34 +20,42 @@ client -> :8080 proxy -> load balancer -> healthy backend
 admin  -> :8081 API ----> server pool <---- health checker (every 30 s)
 ```
 
-| Situation | Response |
+| Situation | What happens |
 |---|---|
-| Backend refuses the connection | 502, and the backend is marked down |
-| Backend takes longer than 5 seconds | 504 |
-| No healthy backend | 503 |
+| Backend refuses the connection | Marked down, request retried on another backend |
+| Connection breaks after it was accepted | 502, **no retry**: the backend may have acted on the request already |
+| No answer within 5 seconds | 504 |
+| No healthy backend left | 503 |
 
 ## Run it
 
-You need Go 1.25.5 or later. Start each command in its own terminal, from the `ReverseProxy` folder:
+You need Go 1.25.5 or later. Start each command in its own terminal:
 
 ```bash
-go run Backends/backend1.go   # test backend on :9001
-go run Backends/backend2.go   # test backend on :9002
-go run main.go                # proxy on :8080, admin API on :8081
+go run ./cmd/testbackend 9001
+go run ./cmd/testbackend 9002
+go run .                        # proxy on :8080, admin API on localhost:8081
 ```
 
-On Windows, `start-all.bat` starts all three. Then try it:
+Then try it:
 
 ```bash
 curl http://localhost:8080/        # run it twice: the backends alternate
 curl http://localhost:8081/status
 ```
 
-Stop one backend and send more requests: after one failed request, all traffic goes to the other one. [TESTING.md](ReverseProxy/TESTING.md) has more scenarios.
+Stop one backend and send more requests: all of them still succeed.
+
+## Test it
+
+```bash
+go test -race ./...
+go test -bench . ./internal/proxy
+```
 
 ## Configuration
 
-Edit `ReverseProxy/config.json`:
+Edit `config.json`:
 
 ```json
 {
@@ -60,8 +70,8 @@ Edit `ReverseProxy/config.json`:
 
 ```bash
 curl http://localhost:8081/status
-curl -X POST http://localhost:8081/Backends -d '{"url": "http://localhost:9003"}'
-curl -X DELETE "http://localhost:8081/Backends?url=http://localhost:9003"
+curl -X POST http://localhost:8081/backends -d '{"url": "http://localhost:9003"}'
+curl -X DELETE "http://localhost:8081/backends?url=http://localhost:9003"
 ```
 
 ## Code layout
@@ -69,14 +79,21 @@ curl -X DELETE "http://localhost:8081/Backends?url=http://localhost:9003"
 | Path | Role |
 |---|---|
 | `main.go` | Configuration, both servers, shutdown |
-| `internal/proxy` | Forwards requests and handles errors |
+| `internal/proxy` | Forwards requests, retries, maps errors to status codes |
 | `internal/balancer` | Load-balancing strategies |
 | `internal/pool` | Backends and their state |
-| `health` | Periodic health checks |
-| `admin` | Admin API |
+| `internal/health` | Periodic health checks |
+| `internal/admin` | Admin API |
+| `cmd/testbackend` | Small server for trying the proxy |
+
+## Design notes
+
+- **State is atomic.** Handlers, the health checker and the admin API touch the same backends at the same time, so their status and counters can only be reached through atomic operations.
+- **Round-robin counts over healthy backends only.** Skipping dead ones while counting would give the whole share of a dead backend to its neighbour.
+- **A request counts as open until its body is sent**, not just until the headers arrive. Otherwise least-connections would not see slow downloads.
 
 ## Known limits
 
-- The admin API has no authentication, so keep port 8081 private.
-- Failed requests are not retried on another backend.
-- There are no automated tests yet.
+- The admin API has no authentication, so it listens on localhost only.
+- No TLS, caching or weighted backends.
+- The 5-second timeout covers the whole response, so it does not suit long downloads or streams.
